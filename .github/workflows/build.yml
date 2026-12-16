@@ -1,0 +1,129 @@
+name: Build MindFeed Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build APK and package ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # The project source is uploaded as one ZIP in the repository root.
+      # This accepts the supplied MindFeed ZIP filename, or any single
+      # ZIP file in the root that contains pubspec.yaml at its top level.
+      - name: Extract MindFeed source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f pubspec.yaml ]; then
+            echo "Flutter project files are already in the repository root."
+          else
+            SOURCE_ZIP=""
+            for candidate in MindFeed-GitHub-Ready.zip MindFeed-Android-Source-2026-12-16.zip MindFeed-Android-Source.zip; do
+              if [ -f "$candidate" ]; then
+                SOURCE_ZIP="$candidate"
+                break
+              fi
+            done
+
+            if [ -z "$SOURCE_ZIP" ]; then
+              for candidate in ./*.zip; do
+                [ -f "$candidate" ] || continue
+                if unzip -Z1 "$candidate" | grep -q '^pubspec.yaml$'; then
+                  SOURCE_ZIP="$candidate"
+                  break
+                fi
+              done
+            fi
+
+            if [ -z "$SOURCE_ZIP" ]; then
+              echo "ERROR: Could not find a MindFeed source ZIP in the repository root."
+              echo "Upload MindFeed-GitHub-Ready.zip to the top level of the repository."
+              exit 1
+            fi
+
+            echo "Extracting $SOURCE_ZIP"
+            mkdir -p /tmp/mindfeed-source
+            unzip -q "$SOURCE_ZIP" -d /tmp/mindfeed-source
+
+            # Support either a ZIP with files at its root or one containing
+            # a single enclosing MindFeed/ folder.
+            if [ -f /tmp/mindfeed-source/pubspec.yaml ]; then
+              cp -a /tmp/mindfeed-source/. .
+            elif [ -f /tmp/mindfeed-source/MindFeed/pubspec.yaml ]; then
+              cp -a /tmp/mindfeed-source/MindFeed/. .
+            else
+              echo "ERROR: ZIP extracted, but pubspec.yaml was not found."
+              find /tmp/mindfeed-source -maxdepth 3 -type f | head -80
+              exit 1
+            fi
+          fi
+
+          test -f pubspec.yaml
+          test -f lib/main.dart
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # The source package intentionally omits generated Android/Gradle files.
+      - name: Generate Android project scaffold
+        run: |
+          flutter create \
+            --platforms=android \
+            --org com.mindfeed \
+            --project-name mindfeed \
+            /tmp/mindfeed-scaffold
+          mkdir -p android
+          cp -a /tmp/mindfeed-scaffold/android/. android/
+          sed -i 's/android:label="mindfeed"/android:label="MindFeed"/' android/app/src/main/AndroidManifest.xml
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Check Flutter project
+        run: flutter analyze --no-pub
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Create ZIP containing the APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/MindFeed.apk
+          cat > dist/INSTALL.txt <<'EOF'
+          MindFeed Android installation
+
+          1. Extract MindFeed-APK.zip on your Android phone.
+          2. Tap MindFeed.apk.
+          3. If Android asks, allow your file manager to install unknown apps.
+          4. Return to the installer and tap Install.
+          EOF
+          cd dist
+          zip -9 -q MindFeed-APK.zip MindFeed.apk INSTALL.txt
+
+      - name: Upload APK and ZIP as GitHub Actions artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MindFeed-Android-${{ github.run_number }}
+          path: |
+            dist/MindFeed.apk
+            dist/MindFeed-APK.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
